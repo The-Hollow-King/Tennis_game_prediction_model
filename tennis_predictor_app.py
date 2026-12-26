@@ -201,14 +201,23 @@ class Predictor:
             diff = row["elo_surface_diff"]
             p1_win = 1.0 / (1.0 + 10 ** (-diff / 400.0))
         else:
-            X = pd.DataFrame([row])
-            X = pd.get_dummies(X)
-            for c in self.feature_cols:
-                if c not in X.columns:
-                    X[c] = 0
-            X = X[self.feature_cols]
-            p1_win = float(self.model.predict_proba(X)[0][1])
-        winner = p1["player"] if p1_win >= 0.5 else p2["player"]
+            # average both player orders so swapping the names gives the same result
+            swapped = dict(row)
+            for key in row:
+                if key.startswith("p1_"):
+                    other = "p2_" + key[3:]
+                    swapped[key], swapped[other] = row[other], row[key]
+            for key in ("elo_surface_diff", "elo_overall_diff"):
+                swapped[key] = -row[key]
+            X = pd.get_dummies(pd.DataFrame([row, swapped]))
+            X = X.reindex(columns=self.feature_cols, fill_value=0)
+            probs = self.model.predict_proba(X)[:, 1]
+            p1_win = float((probs[0] + 1 - probs[1]) / 2)
+        if abs(p1_win - 0.5) > 1e-9:
+            winner = p1["player"] if p1_win > 0.5 else p2["player"]
+        else:
+            # exact tie: use surface Elo, then name, so order still does not matter
+            winner = max((f1["elo_surface"], p1["player"]), (f2["elo_surface"], p2["player"]))[1]
         return {
             "player1": p1["player"],
             "player2": p2["player"],
@@ -232,6 +241,9 @@ class App:
     def _build_ui(self):
         frm = ttk.Frame(self.root, padding=8)
         frm.pack(fill=tk.BOTH, expand=True)
+
+        info = ttk.Label(frm, text=f"Loaded {len(self.predictor.player_names)} players from player_elo_ratings.csv")
+        info.pack(anchor="w")
 
         # manual input
         manual = ttk.LabelFrame(frm, text="Manual match prediction", padding=8)
@@ -312,17 +324,23 @@ class App:
         if not p1 or not p2:
             messagebox.showwarning("Missing input", "Enter both player names.")
             return
-        res = self.predictor.predict_match(p1, p2, self.surface_var.get(), self.gender_var.get(), self.bo_var.get())
+        # always recompute fresh on every click
+        surface = self.surface_var.get()
+        gender = self.gender_var.get()
+        bo = self.bo_var.get()
+        res = self.predictor.predict_match(p1, p2, surface, gender, bo)
         self.clear()
         if "error" in res:
             self.log(res["error"])
+            self.draw_bracket([])
             return
         self.last_results = [{"round": "Match", **res}]
         self.log(self._format_result(res))
         self.draw_bracket(self.last_results)
+        self.canvas.draw_idle()
 
     def _format_result(self, res):
-        return (f"{res.get('round','Match')}: {res['player1']} vs {res['player2']} ({res['surface']}) -> "
+        return (f"{res.get('round','Match')}: {res['player1']} vs {res['player2']} ({res['surface']}, BO{res.get('best_of',3)}) -> "
                 f"Winner: {res['winner']} | P({res['player1']})={res['p1_win_prob']:.1%}, P({res['player2']})={res['p2_win_prob']:.1%}")
 
     def _get_field(self, row, *keys):
