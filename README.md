@@ -55,6 +55,12 @@ These are offline test results for the model alone, without the app’s order av
 ## Getting started
 
 You need Python 3 with Tkinter. The model was saved with scikit-learn 1.9.1, so install that version.
+Also, these files are required if you want to run this program on your pc
+- tennis_predictor_app.py
+- winner_model.joblib (trained model)
+- winner_model_meta.pkl (feature/metadata)
+- app_state.pkl (player history/state used to build features like form, H2H, rolling serve/return stats)
+- player_elo_ratings.csv (player list + Elo/hand/match-count info; the app loads this on startup)
 
 ```bash
 git clone https://github.com/<your-username>/<your-repo>.git
