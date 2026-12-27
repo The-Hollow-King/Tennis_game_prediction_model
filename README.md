@@ -1,43 +1,55 @@
 # 🎾 Tennis Match Winner Predictor
 
-A desktop app that predicts tennis match winners using surface-specific Elo ratings and a decision tree model, for both men’s and women’s matches.
+A desktop app that predicts tennis match winners using Elo ratings, recent form, head-to-head records, serve and return statistics, and a gradient boosting model, for both men’s and women’s matches.
 
 ## Features
 
 - Predict a single match by player names, surface (Hard, Clay, Grass), gender and format (best of 3 or 5)
-- Predict a batch of matches from a CSV file
-- Simulate a knockout bracket from a list of players
-- Fuzzy player-name matching with suggestions
+- Probabilistic simulation (on by default): the winner is drawn at random according to the predicted probability, so results can differ between runs. Untick it to always pick the more likely player
+- Predict a batch of matches from a CSV file, or simulate a knockout bracket from a list of players
+- Re-run the loaded CSV without selecting it again
+- Search for players, with suggestions for misspelled or partial names
+- View or clear a log of the current session’s predictions (not saved to disk)
 - Bracket diagram drawn inside the app
 
 ## How it works
 
-1. `build_player_elo.py` determines each match winner from point-by-point data, cross-checked against official results, then computes Elo ratings per surface (start 1500, K = 40). Overall Elo is the mean of the three surface ratings.
-2. `train_winner_model.py` rebuilds the matches in date order, so each training row uses only ratings from before that match, and trains a `DecisionTreeClassifier` (`max_depth=6`, `min_samples_leaf=50`).
-3. `tennis_predictor_app.py` loads the current ratings and the model in a Tkinter GUI. It runs the model with both player orders and averages the results, so swapping the names doesn’t change the prediction.
+1. `build_player_elo.py` determines each match winner from point-by-point data, cross-checked against official results, then computes Elo ratings per surface (start 1500, K = 40).
+2. `train_winner_model.py` goes through the matches in date order and builds each row from earlier matches only:
+   - surface and overall Elo, win rates and recent form
+   - head-to-head record, rest days and recent workload
+   - rolling serve and return statistics
+   - surface, gender, format, playing hand and tournament context
+
+   It trains a `HistGradientBoostingClassifier` and saves the model, its metadata and a snapshot of player statistics (`app_state.pkl`).
+3. `tennis_predictor_app.py` loads these in a Tkinter GUI and builds the same features for the two players you choose. It runs the model with both player orders and averages the results, so swapping the names doesn’t change the probabilities.
 
 ## Model performance
 
-These figures are for the decision tree alone, without the app’s order averaging.
+Time-based split: trained on the oldest 80% of 12,418 matches and tested on the newest 20%.
 
 | Metric | Value |
 |---|---|
-| Matches in dataset | 12,418 |
-| Train / test split | 80 / 20, random, stratified |
-| Accuracy | 66.3% |
-| ROC AUC | 0.724 |
+| Accuracy | 69.2% |
+| ROC AUC | 0.755 |
+| Log loss | 0.586 |
+| Brier score | 0.201 |
 
-The ratings file covers 1,787 players.
+For reference, a random 80/20 split gives 67.9% accuracy and 0.742 AUC. The model uses 139 features, and the ratings file covers 1,787 players.
+
+These are offline test results for the model alone, without the app’s order averaging. Predictions made in the app may be less accurate (see Limitations).
 
 ## Project structure
 
 ```
 ├── tennis_predictor_app.py    # GUI application
 ├── build_player_elo.py        # Builds Elo ratings from raw data
-├── train_winner_model.py      # Builds the dataset and trains the model
+├── train_winner_model.py      # Builds features and trains the model
 ├── player_elo_ratings.csv     # Current player ratings
+├── app_state.pkl              # Player form, head-to-head and serve/return snapshot
 ├── winner_model.joblib        # Trained model
-└── winner_model_meta.pkl      # Metrics and feature list
+├── winner_model_meta.pkl      # Metrics and feature list
+└── model_accuracy_plan.txt    # Notes on improving accuracy
 ```
 
 ## Getting started
@@ -65,14 +77,14 @@ SF,Jannik Sinner,Novak Djokovic,Hard,M,5
 SF,Carlos Alcaraz,Roger Federer,Hard,M,5
 ```
 
-**Player list** for bracket simulation (players meet in the order listed; surface, gender and format apply to the whole bracket):
+**Player list** for bracket simulation (players meet in the order listed). The optional `surface`, `gender` and `best_of` columns apply to the whole bracket:
 
 ```csv
-player
-Jannik Sinner
-Novak Djokovic
-Carlos Alcaraz
-Roger Federer
+player,surface,gender,best_of
+Jannik Sinner,Hard,M,5
+Novak Djokovic,,,
+Carlos Alcaraz,,,
+Roger Federer,,,
 ```
 
 ## Rebuilding the ratings and model
@@ -80,7 +92,8 @@ Roger Federer
 The raw data is not included. Place these next to the scripts:
 
 - Match Charting Project files: `charting-m-matches.csv`, `charting-w-matches.csv` and `charting-*-points-*.csv` (or merged `matches.csv` and `points.csv`)
-- `official_matched4.pkl` (optional): matched official results. The script that creates it is not included, so results may differ without it.
+- Combined men’s and women’s stats files, named `stats-Overview.csv`, `stats-ServeBasics.csv` and `stats-ReturnOutcomes.csv`. Without them, training still runs but uses default serve and return values
+- `official_matched4.pkl` (optional): matched official results. The script that creates it is not included, so results may differ without it
 
 ```bash
 python build_player_elo.py
@@ -89,10 +102,11 @@ python train_winner_model.py
 
 ## Limitations
 
-- The probabilities come from a shallow tree, so different matchups often get identical values.
-- The random split lets the model train on matches played after some test matches, so accuracy on future matches may differ.
-- Ratings come from volunteer-charted matches, not complete ATP/WTA records.
-- Injuries, recent form and head-to-head record are not modeled.
+- The app has no tournament or round input, so it uses fixed values for those features.
+- Rest days and recent workload are counted from today’s date, so they lose meaning as the data gets older.
+- The saved model is trained on the oldest 80% of matches only.
+- Ratings and statistics come from volunteer-charted matches, not complete ATP/WTA records.
+- Injuries and official rankings are not modeled.
 - Bracket byes are added at the end of the list, and there is no seeding.
 
 ## Data credits
