@@ -3,6 +3,9 @@ import csv
 import pickle
 import re
 import unicodedata
+import datetime
+import collections
+import random
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from statistics import mean
@@ -74,6 +77,19 @@ class Predictor:
         self.model = joblib.load(MODEL_PATH) if os.path.exists(MODEL_PATH) else None
         self.meta = pickle.load(open(META_PATH, "rb")) if os.path.exists(META_PATH) else None
         self.feature_cols = self.meta.get("features") if self.meta else None
+        self.app_state = {}
+        state_path = os.path.join(DIR, "app_state.pkl")
+        if os.path.exists(state_path):
+            try:
+                self.app_state = pickle.load(open(state_path, "rb"))
+            except Exception:
+                self.app_state = {}
+        self.elo_state = self.app_state.get("elo", {})
+        self.matches_played = self.app_state.get("matches_played", {})
+        self.wins = self.app_state.get("wins", {})
+        self.recent = self.app_state.get("recent", {})
+        self.h2h_wins = self.app_state.get("h2h_wins", {})
+        self.last_date = self.app_state.get("last_date", {})
 
     def find_player(self, name):
         if not name:
@@ -158,7 +174,34 @@ class Predictor:
             "hand": (p_row.get("preferred_hand") or "U").strip().upper(),
         }
 
-    def predict_match(self, p1_name, p2_name, surface=DEFAULT_SURFACE, gender="", best_of=3):
+    def _stat_pack(self, player_name, surface):
+        ms = self.matches_played.get(player_name, {})
+        ws = self.wins.get(player_name, {})
+        total_mp = sum(ms.values()) if ms else 0
+        total_w = sum(ws.values()) if ws else 0
+        surf_mp = int(ms.get(surface, 0)) if ms else 0
+        surf_w = int(ws.get(surface, 0)) if ws else 0
+        overall_wr = (total_w / total_mp) if total_mp > 0 else 0.5
+        surf_wr = (surf_w / surf_mp) if surf_mp > 0 else 0.5
+        rec = self.recent.get(player_name, [])
+        recent_form = (sum(rec[-10:]) / len(rec[-10:])) if rec else 0.5
+        last = self.last_date.get(player_name)
+        days = 999
+        if last:
+            try:
+                ld = datetime.datetime.strptime(str(last), "%Y%m%d")
+                days = max(0, min((datetime.datetime.now() - ld).days, 3650))
+            except Exception:
+                days = 999
+        return {"total_matches": total_mp, "surface_matches": surf_mp, "overall_wr": overall_wr, "surface_wr": surf_wr, "recent_form": recent_form, "days_since_last": days}
+
+    def _h2h(self, p1, p2):
+        key = tuple(sorted([p1, p2]))
+        p1w = int(self.h2h_wins.get(f"{key[0]}|||{key[1]}|||{p1}", 0))
+        p2w = int(self.h2h_wins.get(f"{key[0]}|||{key[1]}|||{p2}", 0))
+        return p1w, p2w
+
+    def predict_match(self, p1_name, p2_name, surface=DEFAULT_SURFACE, gender="", best_of=3, sample=False):
         p1 = self.find_player(p1_name)
         p2 = self.find_player(p2_name)
         if p1 is None or p2 is None:
@@ -179,6 +222,10 @@ class Predictor:
         f1 = self.player_features(p1, surface)
         f2 = self.player_features(p2, surface)
         g = (gender or self.gender_map.get(p1["player"]) or self.gender_map.get(p2["player"]) or "M").upper()
+        s1 = self._stat_pack(p1["player"], surface)
+        s2 = self._stat_pack(p2["player"], surface)
+        p1_h2h, p2_h2h = self._h2h(p1["player"], p2["player"])
+
         row = {
             "p1_elo_surface": f1["elo_surface"],
             "p2_elo_surface": f2["elo_surface"],
@@ -186,10 +233,26 @@ class Predictor:
             "p1_elo_overall": f1["elo_overall"],
             "p2_elo_overall": f2["elo_overall"],
             "elo_overall_diff": f1["elo_overall"] - f2["elo_overall"],
-            "p1_surface_matches": f1[f"matches_{surface.lower()}"],
-            "p2_surface_matches": f2[f"matches_{surface.lower()}"],
-            "p1_total_matches": f1["matches_total"],
-            "p2_total_matches": f2["matches_total"],
+            "p1_surface_matches": s1["surface_matches"],
+            "p2_surface_matches": s2["surface_matches"],
+            "p1_total_matches": s1["total_matches"],
+            "p2_total_matches": s2["total_matches"],
+            "p1_winrate_surface": s1["surface_wr"],
+            "p2_winrate_surface": s2["surface_wr"],
+            "winrate_surface_diff": s1["surface_wr"] - s2["surface_wr"],
+            "p1_winrate_overall": s1["overall_wr"],
+            "p2_winrate_overall": s2["overall_wr"],
+            "winrate_overall_diff": s1["overall_wr"] - s2["overall_wr"],
+            "p1_recent_form_10": s1["recent_form"],
+            "p2_recent_form_10": s2["recent_form"],
+            "recent_form_diff": s1["recent_form"] - s2["recent_form"],
+            "p1_h2h_wins": p1_h2h,
+            "p2_h2h_wins": p2_h2h,
+            "h2h_diff": p1_h2h - p2_h2h,
+            "h2h_total": p1_h2h + p2_h2h,
+            "p1_days_since_last": s1["days_since_last"],
+            "p2_days_since_last": s2["days_since_last"],
+            "days_since_last_diff": s1["days_since_last"] - s2["days_since_last"],
             "best_of": int(best_of) if str(best_of).strip() in ("3", "5") else 3,
             "surface": surface,
             "gender": g if g in ("M", "W") else "M",
@@ -197,27 +260,23 @@ class Predictor:
             "p2_hand": f2["hand"] if f2["hand"] in ("R", "L") else "R",
         }
         if self.model is None or not self.feature_cols:
-            # fallback: elo diff probability
             diff = row["elo_surface_diff"]
             p1_win = 1.0 / (1.0 + 10 ** (-diff / 400.0))
         else:
-            # average both player orders so swapping the names gives the same result
-            swapped = dict(row)
-            for key in row:
-                if key.startswith("p1_"):
-                    other = "p2_" + key[3:]
-                    swapped[key], swapped[other] = row[other], row[key]
-            for key in ("elo_surface_diff", "elo_overall_diff"):
-                swapped[key] = -row[key]
-            X = pd.get_dummies(pd.DataFrame([row, swapped]))
-            X = X.reindex(columns=self.feature_cols, fill_value=0)
-            probs = self.model.predict_proba(X)[:, 1]
-            p1_win = float((probs[0] + 1 - probs[1]) / 2)
-        if abs(p1_win - 0.5) > 1e-9:
-            winner = p1["player"] if p1_win > 0.5 else p2["player"]
+            X = pd.DataFrame([row])
+            X = pd.get_dummies(X)
+            for c in self.feature_cols:
+                if c not in X.columns:
+                    X[c] = 0
+            X = X[self.feature_cols]
+            p1_win = float(self.model.predict_proba(X)[0][1])
+
+        # Deterministic mode picks the higher-probability player.
+        # Simulation mode samples by probability so each rerun can produce a different outcome.
+        if sample:
+            winner = p1["player"] if random.random() < p1_win else p2["player"]
         else:
-            # exact tie: use surface Elo, then name, so order still does not matter
-            winner = max((f1["elo_surface"], p1["player"]), (f2["elo_surface"], p2["player"]))[1]
+            winner = p1["player"] if p1_win >= 0.5 else p2["player"]
         return {
             "player1": p1["player"],
             "player2": p2["player"],
@@ -227,8 +286,8 @@ class Predictor:
             "p1_win_prob": p1_win,
             "p2_win_prob": 1 - p1_win,
             "winner": winner,
+            "sampled": sample,
         }
-
 
 class App:
     def __init__(self, root):
@@ -236,11 +295,23 @@ class App:
         root.title("Tennis Match Winner Predictor")
         self.predictor = Predictor()
         self.last_results = []
+        self.last_csv_path = None
+        self.last_csv_mode = None  # 'matches' or 'players'
+        self.run_count = 0
+        self.session_log = []
         self._build_ui()
 
     def _build_ui(self):
         frm = ttk.Frame(self.root, padding=8)
         frm.pack(fill=tk.BOTH, expand=True)
+
+        # menu for session log
+        menubar = tk.Menu(self.root)
+        log_menu = tk.Menu(menubar, tearoff=0)
+        log_menu.add_command(label="View previous predictions / runs", command=self.show_log_window)
+        log_menu.add_command(label="Clear session log", command=self.clear_session_log)
+        menubar.add_cascade(label="Log", menu=log_menu)
+        self.root.config(menu=menubar)
 
         info = ttk.Label(frm, text=f"Loaded {len(self.predictor.player_names)} players from player_elo_ratings.csv")
         info.pack(anchor="w")
@@ -259,6 +330,7 @@ class App:
         self.surface_var = tk.StringVar(value="Hard")
         self.gender_var = tk.StringVar(value="M")
         self.bo_var = tk.StringVar(value="3")
+        self.sample_var = tk.BooleanVar(value=True)
 
         ttk.Entry(manual, textvariable=self.p1_var, width=28).grid(row=0, column=1, padx=4)
         ttk.Entry(manual, textvariable=self.p2_var, width=28).grid(row=0, column=3, padx=4)
@@ -273,6 +345,8 @@ class App:
         filefrm.pack(fill=tk.X, pady=(8, 0))
         ttk.Button(filefrm, text="Load match CSV and predict", command=self.load_csv).pack(side=tk.LEFT)
         ttk.Button(filefrm, text="Simulate bracket from player list CSV", command=self.load_player_list).pack(side=tk.LEFT, padx=6)
+        ttk.Button(filefrm, text="Re-run loaded CSV", command=self.rerun_csv).pack(side=tk.LEFT, padx=6)
+        ttk.Checkbutton(filefrm, text="Probabilistic simulation (outcome can vary each run)", variable=self.sample_var).pack(side=tk.LEFT, padx=10)
         ttk.Label(filefrm, text="Match CSV: round,player1,player2[,surface,gender,best_of]. Player list CSV: player[,surface,gender,best_of]").pack(side=tk.LEFT, padx=10)
 
         # output
@@ -293,12 +367,53 @@ class App:
         self.canvas = FigureCanvasTkAgg(self.fig, master=right)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
-    def log(self, msg):
+    def log(self, msg, also_session=True):
         self.text.insert(tk.END, msg + "\n")
         self.text.see(tk.END)
+        if also_session:
+            self.session_log.append(msg)
 
     def clear(self):
         self.text.delete("1.0", tk.END)
+
+    def _start_run(self, label):
+        self.run_count += 1
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        header = f"=== Run {self.run_count} | {ts} | {label} ==="
+        self.log(header)
+        return header
+
+    def rerun_csv(self):
+        if not self.last_csv_path or not self.last_csv_mode:
+            messagebox.showinfo("No CSV", "Load a CSV first, then you can re-run it.")
+            return
+        if self.last_csv_mode == 'matches':
+            self._run_match_csv(self.last_csv_path, rerun=True)
+        elif self.last_csv_mode == 'players':
+            self._run_player_list_csv(self.last_csv_path, rerun=True)
+
+    def show_log_window(self):
+        win = tk.Toplevel(self.root)
+        win.title("Previous predictions / run log")
+        win.geometry("900x500")
+        frm = ttk.Frame(win, padding=8)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frm, text="Session log (all runs and predictions in this app session):").pack(anchor="w")
+        txt = tk.Text(frm, wrap="none")
+        txt.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+        yscroll = ttk.Scrollbar(txt, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=yscroll.set)
+        yscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        content = "\n".join(self.session_log) if self.session_log else "(No predictions yet.)"
+        txt.insert("1.0", content)
+        txt.configure(state="disabled")
+
+    def clear_session_log(self):
+        if not self.session_log:
+            return
+        if messagebox.askyesno("Clear log", "Clear the in-app session prediction log?"):
+            self.session_log.clear()
+            self.log("(Session log cleared)", also_session=False)
 
     def search_player(self):
         q = self.p1_var.get().strip() or self.p2_var.get().strip()
@@ -328,13 +443,15 @@ class App:
         surface = self.surface_var.get()
         gender = self.gender_var.get()
         bo = self.bo_var.get()
-        res = self.predictor.predict_match(p1, p2, surface, gender, bo)
-        self.clear()
+        sample = bool(self.sample_var.get())
+        res = self.predictor.predict_match(p1, p2, surface, gender, bo, sample=sample)
         if "error" in res:
             self.log(res["error"])
             self.draw_bracket([])
             return
         self.last_results = [{"round": "Match", **res}]
+        mode = "probabilistic" if sample else "deterministic"
+        self._start_run(f"Manual prediction ({mode}): {res['player1']} vs {res['player2']}")
         self.log(self._format_result(res))
         self.draw_bracket(self.last_results)
         self.canvas.draw_idle()
@@ -356,6 +473,11 @@ class App:
         path = filedialog.askopenfilename(title="Select tournament CSV", filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
         if not path:
             return
+        self.last_csv_path = path
+        self.last_csv_mode = 'matches'
+        self._run_match_csv(path, rerun=False)
+
+    def _run_match_csv(self, path, rerun=False):
         try:
             rows = list(csv.DictReader(open(path, newline="", encoding="utf-8-sig")))
         except Exception as e:
@@ -364,7 +486,13 @@ class App:
         if not rows:
             messagebox.showwarning("Empty", "CSV has no rows.")
             return
-        self.clear()
+        if self.session_log:
+            self.log("")  # separator between runs
+        sample = bool(self.sample_var.get())
+        mode = "probabilistic" if sample else "deterministic"
+        label = f"{'Re-run' if rerun else 'Run'} match CSV ({mode}): {os.path.basename(path)}"
+        self._start_run(label)
+        self.log(f"File: {path}")
         results = []
         for i, row in enumerate(rows, 1):
             p1 = self._get_field(row, "player1", "player_1", "p1", "Player 1")
@@ -376,7 +504,7 @@ class App:
             if not p1 or not p2:
                 self.log(f"{rnd}: skipped (missing player names)")
                 continue
-            res = self.predictor.predict_match(p1, p2, surface, gender, bo)
+            res = self.predictor.predict_match(p1, p2, surface, gender, bo, sample=sample)
             if "error" in res:
                 self.log(f"{rnd}: {res['error']}")
                 continue
@@ -396,6 +524,11 @@ class App:
         path = filedialog.askopenfilename(title="Select player list CSV (column: player)", filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
         if not path:
             return
+        self.last_csv_path = path
+        self.last_csv_mode = 'players'
+        self._run_player_list_csv(path, rerun=False)
+
+    def _run_player_list_csv(self, path, rerun=False):
         try:
             rows = list(csv.DictReader(open(path, newline="", encoding="utf-8-sig")))
         except Exception as e:
@@ -422,8 +555,13 @@ class App:
         byes = n - len(players)
         bracket_players = players + ["BYE"] * byes
         round_names = {2: "F", 4: "SF", 8: "QF", 16: "R16", 32: "R32", 64: "R64", 128: "R128"}
-        rnd_name = round_names.get(n, f"R{n}")
-        self.clear()
+        if self.session_log:
+            self.log("")
+        sample = bool(self.sample_var.get())
+        mode = "probabilistic" if sample else "deterministic"
+        label = f"{'Re-run' if rerun else 'Run'} bracket simulation ({mode}): {os.path.basename(path)}"
+        self._start_run(label)
+        self.log(f"File: {path}")
         self.log(f"Simulating {n}-player bracket ({len(players)} players, {byes} byes)")
         results = []
         current = bracket_players
@@ -444,7 +582,7 @@ class App:
                     self.log(f"{rnd}: {p2} advances (bye)")
                     next_round.append(p2)
                     continue
-                res = self.predictor.predict_match(p1, p2, surface, gender, bo)
+                res = self.predictor.predict_match(p1, p2, surface, gender, bo, sample=sample)
                 if "error" in res:
                     self.log(f"{rnd}: {res['error']}")
                     # fall back to first player
@@ -463,6 +601,7 @@ class App:
         self.last_results = results
         if results:
             self.draw_bracket(results)
+        self.log(f"Total matches predicted: {len(results)}")
 
     def draw_bracket(self, results):
         self.ax.clear()
